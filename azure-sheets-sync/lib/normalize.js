@@ -3,7 +3,7 @@
 // name, tipo "System.State") e devolve um objeto simples e previsível pro
 // resto da aplicação usar.
 
-const { extractItemSprintNumber } = require("./sprintUtils");
+const { extractItemSprintNumber, extractSprintNumber } = require("./sprintUtils");
 
 // XML 1.0 não aceita boa parte dos caracteres de controle (só permite TAB,
 // LF e CR entre os "baixos"). Título/observações vindos do Azure às vezes
@@ -20,6 +20,16 @@ function sanitizeXmlText(value) {
   return String(value).replace(ILLEGAL_XML_CHARS_RE, "");
 }
 
+// Nº de chamado no título, ex.: "C2600-00000" ou "[REQ - C2607-8248]".
+// Formato: C + 4 dígitos + hífen + 3 a 6 dígitos (o do hífen varia no Azure).
+const CHAMADO_RE = /\bC\d{4}-\d{3,6}\b/gi;
+
+/** Todos os nºs de chamado do título (únicos, em maiúsculas), separados por ", ". "" se não houver. */
+function extractChamadoFromTitle(title) {
+  const achados = String(title || "").match(CHAMADO_RE) || [];
+  return [...new Set(achados.map((c) => c.toUpperCase()))].join(", ");
+}
+
 function normalizeWorkItem(rawItem, fieldsConfig) {
   const f = rawItem.fields || {};
 
@@ -34,10 +44,14 @@ function normalizeWorkItem(rawItem, fieldsConfig) {
     .filter(Boolean);
   const iterationPath = f[fieldsConfig.iterationPath] || "";
   const boardColumn = (f[fieldsConfig.boardColumn] || "").toString().trim();
-  const chamado = f[fieldsConfig.chamado];
+  const chamadoCampo = f[fieldsConfig.chamado];
+  const chamado = extractChamadoFromTitle(title) || chamadoCampo; // título manda; campo customizado (só online) é reserva
 
   const createdDateRaw = fieldsConfig.createdDate ? f[fieldsConfig.createdDate] : null;
   const createdDate = createdDateRaw ? new Date(createdDateRaw) : null;
+
+  const closedDateRaw = fieldsConfig.closedDate ? f[fieldsConfig.closedDate] : null;
+  const closedDate = closedDateRaw ? new Date(closedDateRaw) : null;
 
   const sprintNumber = extractItemSprintNumber(iterationPath, title);
 
@@ -51,7 +65,10 @@ function normalizeWorkItem(rawItem, fieldsConfig) {
     boardColumn,
     chamado: sanitizeXmlText(chamado === undefined || chamado === null ? "" : String(chamado).trim()),
     createdDate: createdDate && !Number.isNaN(createdDate.getTime()) ? createdDate : null,
+    closedDate: closedDate && !Number.isNaN(closedDate.getTime()) ? closedDate : null,
     sprintNumber,
+    // Número da sprint SÓ do Iteration Path (é ele que define em que sprint o card está/foi entregue).
+    sprintIteration: extractSprintNumber(iterationPath),
   };
 }
 
@@ -60,4 +77,4 @@ function hasTag(item, tagName) {
   return item.tags.some((t) => t.toLowerCase() === target);
 }
 
-module.exports = { normalizeWorkItem, hasTag, sanitizeXmlText };
+module.exports = { normalizeWorkItem, extractChamadoFromTitle, hasTag, sanitizeXmlText };

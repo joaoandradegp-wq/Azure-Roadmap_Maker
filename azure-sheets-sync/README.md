@@ -191,3 +191,52 @@ não com o arquivo de vocês especificamente (que é bem mais complexo). Se a
 planilha real do OneDrive corromper de novo mesmo com essa correção, guarde
 o backup gerado (`.backup-<data>.xlsx`, criado automaticamente antes de
 cada salvamento) e avise — precisa investigar com o arquivo real.
+
+
+## Mudanças de 02/12/2026 (planilha nova com colunas Prioridade, Sprint, Responsável, Projeto...)
+
+- **Novo motor de escrita (`lib/xlsxBook.js`)**: o programa não usa mais o ExcelJS pra salvar. Ele edita só as linhas da LIVRE Oficial e da Pró ativos direto no XML; o resto do arquivo (outras abas, estilos, textos, comentários, dropdown de Status, tabela dinâmica) sai byte a byte igual. Isso corrigiu abas trocadas de lugar, datas da Capa virando número e o dropdown de Status sumindo.
+- Status do GMUD agora é **"GMUD"** (nome da lista da aba Status) e o catch-all agora é **"Em Desenvolvimento"** ("Na sprint Atual" não existe mais na lista). Ajustável em `config.json -> statusMapping`.
+- Card repetido em várias linhas: Status/Chamado/Classificação atualizam em todas; o Resumo só na primeira.
+- "N/A", "-" no Nº Azure contam como sem Nº Azure. Chamado já digitado nunca é apagado. Classificação grava "BUG" e não sobrescreve valores manuais (Spike, Pesquisa).
+- Data da Inserção de linha nova usa a data de criação no fuso de São Paulo.
+- `npm test` roda `test-rules.js`.
+
+## Modo OFFLINE (04/12/2026)
+
+O `rodar_sync.bat` agora roda **offline por padrão**: não pede token e não conecta no Azure. Ele lê o `sync-planilha-LIVRE.json` (mesma pasta do `.bat`) — ou você **arrasta outro `.json` em cima do `.bat`**. Para consultar o Azure de verdade, use o `rodar_sync_online.bat`.
+
+Linha de comando: `node sync.js` (usa `config.json -> origem.modo`), `node sync.js --offline [arquivo.json]`, `node sync.js arquivo.json`, `node sync.js --online`.
+
+O JSON exportado **não traz** a coluna do board, a data de criação nem o Chamado, então no modo offline:
+- **Status** vem do State do card quando não há coluna do board: `Closed -> Entregue`, `Resolved -> GMUD`, `Refined/Refinement -> Backlog`, `Active` -> Em Desenvolvimento (ou Em Análise Técnica TI com a tag, ou Backlog se estiver na raiz do projeto). Configurável em `statusMapping.stateFallback`.
+- Card **finalizado** (Entregue/GMUD) agora vence a regra "Iteration Path na raiz = Backlog" (valia também online).
+- **Data da Inserção** de linha nova = hoje (`origem.dataInsercaoSemCriacao`: "hoje" ou "vazio"). A data de corte usa a data de fechamento quando não há data de criação.
+- **Chamado** não é tocado (o arquivo não tem).
+- Nº Azure da planilha que **não está no arquivo** fica como está (o arquivo pode ser parcial). Para o comportamento antigo, `origem.marcarForaDoArquivoComoBacklog: true`.
+- Cards sem a tag "Livre" e tipos fora de `query.workItemTypes` são filtrados como na consulta online.
+- Classificação só é gravada na primeira linha de um card repetido, e não é decidida quando o card tem as duas tags (Bug e Melhoria).
+
+## Regras do sync (versão final de 04/12/2026)
+
+Origem dos dados: Azure (online) ou o JSON exportado (offline). Abas: **LIVRE Oficial** (todos os cards) e **Pró ativos** (só os proativos; um proativo vai para as duas abas).
+
+**Linhas já existentes** (achadas pelo Nº Azure):
+- Status **Entregue**: nada muda — exceto a coluna **Sprint** (`statusMapping.congeladosAtualizamSprint`).
+- **Sem Nº Azure**: nada muda na linha.
+- **Sprint** = número da sprint do Iteration Path do card, em qualquer status.
+- **Resumo Melhoria** = título do Azure, sempre que mudou (num card repetido em várias linhas, só na primeira: `resumoEmLinhasRepetidas`).
+- **Chamado** = nº `C2600-00000` que estiver no título. BUG sem nº no título e com a célula vazia recebe "Proativo".
+- **Data da Inserção** em branco = data de criação do card.
+- Status (só valores que o programa controla, nunca um status manual da BO) e Classificação (Melhoria/BUG pelas tags; Spike/Pesquisa ficam) seguem o Azure.
+
+**Card do Azure que não está na planilha**: vira linha nova logo abaixo da última. Data da Inserção = criação do card, Solicitante = Funil, Área = Funil, Status pela coluna do board, Classificação pelas tags Bug/Melhoria, Chamado como acima, Sprint pelo Iteration Path. Projeto, Prioridade, Responsável etc. ficam em branco.
+
+**Para o modo offline funcionar por completo, o JSON precisa ter** `System.CreatedDate` (data de criação) e `System.BoardColumn` (coluna do board). O programa avisa no log quando faltam.
+
+## Atualização de 05/12/2026
+
+- **Extração pelo navegador:** `script_console_offline_sync-planilha.js` (F12 logado no Azure -> Console -> colar). Gera o `sync-planilha-LIVRE.json` só com os campos que o sync usa: Id, Title, WorkItemType, State, Tags, IterationPath, BoardColumn, CreatedDate e ClosedDate. Tem outro nome que o `workitems-LIVRE.json` do roadmap para um não sobrescrever o outro.
+- **Data da Inserção** das linhas novas = data de criação do card no Azure (`System.CreatedDate`, no fuso de São Paulo). Também é preenchida em linha existente com a data em branco, inclusive Entregue (`statusMapping.congeladosPreencheDataVazia`).
+- **Nº Azure não se repete na aba** (`config.json -> duplicados`): linhas repetidas com o mesmo Resumo são consolidadas: a primeira linha do card é mantida (recebe o que só as repetidas tinham, ex. Chamado) e as demais são **esvaziadas** — a linha em branco fica no lugar porque apagar a linha no Excel deslocaria comentários, hiperlinks, filtro e formatação. Para removê-las, filtre "Resumo Melhoria" por (Vazias) e exclua. Se o Resumo diferir (histórias diferentes do mesmo card), só avisa no log. `duplicados.acao: "avisar"` só lista, sem mexer.
+- Linha nova sempre entra **logo abaixo da última linha com dados** (não ocupa buracos).

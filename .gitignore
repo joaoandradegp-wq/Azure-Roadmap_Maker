@@ -29,3 +29,4 @@ status_report/script_console_offline_status-report.h
 script_console_offline_roadmap.js
 status_report/script_console_offline_status-report.js
 status_report/data/status-ajustes-LIVRE.json
+azure-sheets-sync/workitems-LIVRE.json
