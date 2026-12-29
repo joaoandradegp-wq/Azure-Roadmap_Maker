@@ -66,7 +66,7 @@ Esse campo aceita dois formatos:
   pasta do OneDrive, por exemplo:
 
   ```json
-  "filePath": "C:\\Users\\joaoa\\Unidas\\IT Transformação Digital - Backlog Funil de Vendas - BO + PO\\Ongoing - Melhorias Funil de Vendas - Livre.xlsx"
+   "filePath": "C:\\caminho\\para\\sua\\planilha.xlsx"
   ```
 
   (repare nas barras duplas `\\` — é assim que o JSON escreve uma barra
