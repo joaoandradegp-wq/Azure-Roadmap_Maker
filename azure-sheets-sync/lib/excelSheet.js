@@ -1,28 +1,24 @@
 // lib/excelSheet.js
-// Abre o .xlsx local (sincronizado via OneDrive), localiza linhas pela
-// coluna "Nº Azure", atualiza campos específicos e cria linhas novas quando
-// necessário — SEM NUNCA apagar linhas ou colunas já existentes.
-//
-// Usa exceljs porque ele preserva formatação/estilos do arquivo original
-// (cores, larguras de coluna, fórmulas de outras abas) ao salvar de volta.
+// REESCRITO em 02/12/2026 -- agora fala com lib/xlsxBook.js (edição direta do
+// XML do .xlsx, sem ExcelJS). Mantém os mesmos nomes de função que o sync.js
+// já usava. NUNCA apaga linhas/colunas existentes.
 
 const fs = require("fs");
 const path = require("path");
-const ExcelJS = require("exceljs");
-const { buildFinalXlsxBuffer, validateZipXmlPartsWellFormed } = require("./xlsxSurgery");
+const { XlsxBook, validateZipXmlPartsWellFormed, numToCol } = require("./xlsxBook");
 
-/** Lê a linha de cabeçalho e devolve um mapa { "Nome da Coluna": número da coluna }. */
+/** Lê a linha de cabeçalho e devolve { "Nome da Coluna": número da coluna }. */
 function readHeaderMap(worksheet, headerRow) {
   const map = {};
-  const row = worksheet.getRow(headerRow);
+  const row = worksheet.peekRow(headerRow);
+  if (!row) return map;
   row.eachCell({ includeEmpty: false }, (cell, colNumber) => {
     const name = (cell.value ?? "").toString().trim();
-    if (name) map[name] = colNumber;
+    if (name && !map[name]) map[name] = colNumber; // se o nome repetir, vale a primeira coluna
   });
   return map;
 }
 
-/** Confere se todas as colunas esperadas existem na aba; lança erro claro se faltar alguma. */
 function assertColumns(headerMap, expectedNames, sheetName) {
   const faltando = expectedNames.filter((name) => !headerMap[name]);
   if (faltando.length > 0) {
@@ -33,356 +29,187 @@ function assertColumns(headerMap, expectedNames, sheetName) {
   }
 }
 
-/** Normaliza um valor de "Nº Azure" pra comparação (string, sem espaços, sem .0 de float). */
+/**
+ * Normaliza "Nº Azure" pra comparação. Só conta como número de card se for
+ * composto só de dígitos (aceita espaços nas pontas e ".0"). "N/A", "-",
+ * "a definir" etc. viram null = "sem Nº Azure".
+ */
 function normalizeAzureId(value) {
-  if (value === null || value === undefined || value === "") return null;
-  const asNumber = Number(value);
-  if (!Number.isNaN(asNumber)) return String(Math.trunc(asNumber));
-  return String(value).trim();
+  if (value === null || value === undefined) return null;
+  const text = String(value).trim().replace(/\.0+$/, "");
+  return /^\d+$/.test(text) ? text : null;
 }
 
-/** Procura a linha (a partir de headerRow+1) cuja coluna azureIdCol bate com o id procurado. */
-function findRowByAzureId(worksheet, azureIdCol, headerRow, azureId) {
+/** TODAS as linhas cujo Nº Azure bate (a planilha tem cards repetidos em várias linhas). */
+function findRowsByAzureId(worksheet, azureIdCol, headerRow, azureId) {
   const target = normalizeAzureId(azureId);
-  if (target === null) return null;
-
+  if (target === null) return [];
+  const found = [];
   for (let r = headerRow + 1; r <= worksheet.rowCount; r++) {
-    const row = worksheet.getRow(r);
-    const cellValue = row.getCell(azureIdCol).value;
-    if (normalizeAzureId(cellValue) === target) {
-      return row;
-    }
+    const row = worksheet.peekRow(r);
+    if (!row) continue;
+    if (normalizeAzureId(row.getCell(azureIdCol).value) === target) found.push(row);
   }
-  return null;
+  return found;
 }
 
-/** Confere se uma linha está totalmente vazia (sem nenhum valor em nenhuma coluna usada). */
+function findRowByAzureId(worksheet, azureIdCol, headerRow, azureId) {
+  return findRowsByAzureId(worksheet, azureIdCol, headerRow, azureId)[0] || null;
+}
+
+function normalizarTexto(v) {
+  return String(v === null || v === undefined ? "" : v)
+    .toLowerCase()
+    .replace(/[“”"']/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Nº Azure repetido na aba: mantém a PRIMEIRA linha, copia pra ela o que as outras
+ * têm preenchido e a primeira não (ex.: Chamado) e ESVAZIA as repetidas.
+ * Não apaga a linha do Excel (isso deslocaria comentários, hiperlinks, filtros e
+ * formatação condicional): deixa uma linha em branco, que você exclui com um filtro.
+ * Só consolida quando o Resumo Melhoria é o mesmo (se o texto difere, são histórias
+ * diferentes do mesmo card: só avisa).
+ * @returns {{ limpas: {azure:string, linha:number, mantida:number}[], divergentes: {azure:string, linhas:number[]}[] }}
+ */
+function consolidarDuplicados(worksheet, headerRow, azureIdCol, resumoCol, opcoes = {}) {
+  const grupos = new Map();
+  for (let r = headerRow + 1; r <= worksheet.rowCount; r++) {
+    const row = worksheet.peekRow(r);
+    if (!row) continue;
+    const id = normalizeAzureId(row.getCell(azureIdCol).value);
+    if (id === null) continue;
+    if (!grupos.has(id)) grupos.set(id, []);
+    grupos.get(id).push(row);
+  }
+
+  const out = { limpas: [], divergentes: [] };
+  for (const [azure, rows] of grupos) {
+    if (rows.length < 2) continue;
+    const [manter, ...outras] = rows;
+    const resumos = new Set(rows.map((r) => normalizarTexto(r.getCell(resumoCol).value)));
+    if (opcoes.somenteSeResumoIgual !== false && resumos.size > 1) {
+      out.divergentes.push({ azure, linhas: rows.map((r) => r.number) });
+      continue;
+    }
+    for (const dup of outras) {
+      if (opcoes.apenasAvisar) {
+        out.limpas.push({ azure, linha: dup.number, mantida: manter.number });
+        continue;
+      }
+      for (const [col] of dup.cells) {
+        const origem = dup.getCell(col).value;
+        const destino = manter.getCell(col);
+        const vazio = destino.value === null || destino.value === undefined || destino.value === "";
+        const temValor = origem !== null && origem !== undefined && origem !== "";
+        if (vazio && temValor) destino.value = origem;
+      }
+      worksheet.clearRow(dup.number);
+      out.limpas.push({ azure, linha: dup.number, mantida: manter.number });
+    }
+  }
+  return out;
+}
+
 function isRowEmpty(worksheet, rowNumber) {
-  const row = worksheet.getRow(rowNumber);
-  for (let c = 1; c <= worksheet.columnCount; c++) {
-    const v = row.getCell(c).value;
-    if (v !== null && v !== undefined && v !== "") return false;
-  }
-  return true;
+  return worksheet.isRowEmpty(rowNumber);
 }
 
-/** Acha a última linha com dado real na planilha (pra copiar estilo). Devolve null se não existir nenhuma. */
-function lastDataRow(worksheet, headerRow) {
-  let last = null;
-  for (let r = headerRow + 1; r <= worksheet.rowCount; r++) {
-    if (!isRowEmpty(worksheet, r)) last = r;
-  }
-  return last;
+/** Cria linha nova copiando o estilo da última linha de dados. */
+function appendStyledRow(worksheet, headerRow, values) {
+  return worksheet.appendRow(values, headerRow);
 }
 
-/**
- * Acha a primeira linha livre pra inserir um registro novo: a primeira linha
- * vazia logo após o cabeçalho, ou o fim da planilha se não houver nenhuma
- * (nunca pula uma linha em branco só porque `worksheet.rowCount` já "conta"
- * ela por ter formatação).
- */
-function firstFreeRow(worksheet, headerRow) {
-  for (let r = headerRow + 1; r <= worksheet.rowCount + 1; r++) {
-    if (isRowEmpty(worksheet, r)) return r;
-  }
-  return worksheet.rowCount + 1;
-}
-
-/**
- * Cria uma linha nova. Por padrão copia o estilo da última linha de dados
- * real (`lastDataRow`) — mas NUNCA copia o estilo do cabeçalho: se não existir
- * nenhuma linha de dados ainda, cai num estilo simples (`fallbackStyle`, se
- * passado) em vez de herdar a formatação do título da tabela.
- * `values` é um mapa { colNumber: valor }.
- */
-function appendStyledRow(worksheet, headerRow, values, options = {}) {
-  const newRowNumber = firstFreeRow(worksheet, headerRow);
-  const newRow = worksheet.getRow(newRowNumber);
-
-  const templateRowNumber = lastDataRow(worksheet, headerRow);
-  if (templateRowNumber) {
-    const templateRow = worksheet.getRow(templateRowNumber);
-    templateRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
-      newRow.getCell(colNumber).style = { ...cell.style };
-    });
-  } else if (options.fallbackStyle) {
-    applyFallbackStyle(worksheet, headerRow, newRow, options.fallbackStyle);
-  }
-
-  for (const [colNumber, value] of Object.entries(values)) {
-    newRow.getCell(Number(colNumber)).value = value;
-  }
-  newRow.commit();
-  return newRow;
-}
-
-/**
- * Aplica um estilo simples e explícito numa linha nova quando não há
- * nenhuma linha de dados real pra copiar (ex: aba "Pró ativos" só com
- * cabeçalho preenchido). Borda fina preta em toda célula usada, fonte
- * normal (não a do cabeçalho), e alinhamento à esquerda nas colunas
- * indicadas por nome.
- */
-function applyFallbackStyle(worksheet, headerRow, row, fallbackStyle) {
-  const headerMap = readHeaderMap(worksheet, headerRow);
-  const leftAlignCols = new Set(
-    (fallbackStyle.leftAlignColumns || []).map((name) => headerMap[name]).filter(Boolean)
-  );
-  const thinBorder = {
-    top: { style: "thin", color: { argb: "FF000000" } },
-    left: { style: "thin", color: { argb: "FF000000" } },
-    bottom: { style: "thin", color: { argb: "FF000000" } },
-    right: { style: "thin", color: { argb: "FF000000" } },
-  };
-
-  for (let c = 1; c <= worksheet.columnCount; c++) {
-    const cell = row.getCell(c);
-    cell.font = { name: fallbackStyle.fontName || "Calibri", size: fallbackStyle.fontSize || 11 };
-    cell.border = thinBorder;
-    cell.alignment = leftAlignCols.has(c) ? { horizontal: "left" } : {};
-  }
-}
-
-/**
- * Redimensiona a largura das colunas indicadas por nome (via header) pro
- * maior conteúdo já presente na coluna, com um mínimo/máximo razoável —
- * já que exceljs não tem "autofit" nativo como o Excel.
- */
-function autoFitColumns(worksheet, headerRow, columnNames, { min = 10, max = 150, padding = 2 } = {}) {
-  const headerMap = readHeaderMap(worksheet, headerRow);
-  for (const name of columnNames) {
-    const colNumber = headerMap[name];
-    if (!colNumber) continue;
-
-    let longest = name.length;
-    for (let r = headerRow + 1; r <= worksheet.rowCount; r++) {
-      const v = worksheet.getRow(r).getCell(colNumber).value;
-      if (v === null || v === undefined) continue;
-      const text = typeof v === "object" && v.richText ? v.richText.map((t) => t.text).join("") : String(v);
-      if (text.length > longest) longest = text.length;
-    }
-
-    worksheet.getColumn(colNumber).width = Math.min(max, Math.max(min, longest + padding));
-  }
-}
-
-/**
- * Compacta uma lista de números de linha em intervalos contíguos, tipo
- * [2,3,4,7,8,10] -> "2:4,7:8,10". Só pra deixar o `ref` da formatação
- * condicional mais enxuto quando as linhas novas forem sequenciais.
- */
-function compressRowRanges(rowNumbers) {
-  const sorted = [...new Set(rowNumbers)].sort((a, b) => a - b);
-  const ranges = [];
-  let start = null;
-  let prev = null;
-  for (const r of sorted) {
-    if (start === null) {
-      start = r;
-    } else if (r !== prev + 1) {
-      ranges.push([start, prev]);
-      start = r;
-    }
-    prev = r;
-  }
-  if (start !== null) ranges.push([start, prev]);
-  return ranges;
-}
-
-/**
- * Colore o Status das linhas NOVAS criadas nesta execução — SEM tocar em
- * nenhuma célula/estilo já existente na planilha.
- *
- * IMPORTANTE: nunca usar `cell.fill =` / `cell.font =` direto em células que
- * já existiam no arquivo carregado. Em planilhas grandes e antigas como esta,
- * várias células compartilham o mesmo registro de estilo internamente no
- * exceljs; mexer no estilo de uma pode silenciosamente vazar pra outras que
- * usavam o mesmo estilo, corrompendo a formatação (e em alguns casos até a
- * tabela de estilos do arquivo, fazendo o Excel "reparar" o arquivo e
- * descartar linhas). Por isso, pra colorir linha nova, a gente NUNCA mexe em
- * estilo de célula — só adiciona uma regra de formatação condicional nova
- * (igual a que já existe manualmente pra Entregue/Cancelado), restrita só ao
- * intervalo das linhas criadas agora. Isso é seguro porque não toca em nada
- * que já existia no arquivo.
- */
-function addStatusColorRuleForNewRows(worksheet, statusColNumber, newRowNumbers, colorMap) {
+/** Registra as linhas novas pra receberem a cor de Status que a planilha já usa (Entregue/Cancelado). */
+function addStatusColorRuleForNewRows(worksheet, statusColNumber, newRowNumbers) {
   if (!newRowNumbers || newRowNumbers.length === 0) return;
-  const colLetter = worksheet.getColumn(statusColNumber).letter;
-  const ranges = compressRowRanges(newRowNumbers);
-  const ref = ranges.map(([a, b]) => (a === b ? `${colLetter}${a}` : `${colLetter}${a}:${colLetter}${b}`)).join(" ");
-
-  const rules = Object.entries(colorMap).map(([status, colors]) => ({
-    type: "cellIs",
-    operator: "equal",
-    formulae: [`"${status}"`],
-    style: {
-      fill: { type: "pattern", pattern: "solid", bgColor: { argb: colors.fill } },
-      font: { color: { argb: colors.font } },
-    },
-  }));
-  if (rules.length === 0) return;
-
-  worksheet.addConditionalFormatting({ ref, rules });
+  worksheet.cfCol = numToCol(statusColNumber);
+  worksheet.cfRows.push(...newRowNumbers);
 }
 
-/**
- * Calcula a fórmula de validação em lista (Listbox) pra coluna "Status",
- * a partir da aba "Status" da própria planilha: pega a última linha
- * preenchida da coluna indicada, então a lista sempre acompanha se alguém
- * adicionar um novo status na aba "Status" no futuro.
- * Devolve algo como `Status!$A$2:$A$21`, ou null se a aba/coluna não existir.
- */
-function computeStatusListFormula(workbook, validationConfig) {
+/** Lista de Status válidos da aba "Status" (coluna configurada), sem o cabeçalho. */
+async function readStatusList(book, validationConfig) {
+  if (!validationConfig) return [];
+  const sheet = await book.getWorksheet(validationConfig.sheet);
+  if (!sheet) return [];
+  const col = (validationConfig.column || "A").toUpperCase().charCodeAt(0) - 64;
+  const out = [];
+  for (let r = (validationConfig.headerRow || 1) + 1; r <= sheet.rowCount; r++) {
+    const row = sheet.peekRow(r);
+    const v = row && row.getCell(col).value;
+    if (v !== null && v !== undefined && String(v).trim() !== "") out.push(String(v).trim());
+  }
+  return out;
+}
+
+async function computeStatusListFormula(book, validationConfig) {
   if (!validationConfig) return null;
-  const sheetName = validationConfig.sheet;
+  const sheet = await book.getWorksheet(validationConfig.sheet);
+  if (!sheet) return null;
   const colLetter = validationConfig.column || "A";
   const headerRow = validationConfig.headerRow || 1;
-
-  const sheet = workbook.getWorksheet(sheetName);
-  if (!sheet) return null;
-
+  const col = colLetter.toUpperCase().charCodeAt(0) - 64;
   let lastRow = headerRow;
   for (let r = headerRow + 1; r <= sheet.rowCount; r++) {
-    const v = sheet.getCell(`${colLetter}${r}`).value;
+    const row = sheet.peekRow(r);
+    const v = row && row.getCell(col).value;
     if (v !== null && v !== undefined && String(v).trim() !== "") lastRow = r;
   }
   if (lastRow <= headerRow) return null;
-
-  return `'${sheetName}'!$${colLetter}$${headerRow + 1}:$${colLetter}$${lastRow}`;
+  return `${validationConfig.sheet}!$${colLetter}$${headerRow + 1}:$${colLetter}$${lastRow}`;
 }
 
-/**
- * Aplica (ou reaplica) a validação em lista (Listbox) na célula de Status
- * de uma linha específica, apontando pra fórmula calculada por
- * `computeStatusListFormula`. Chamado toda vez que o app escreve um valor
- * de Status -- tanto em linha nova quanto em linha já existente -- pra
- * garantir que o campo continue sendo um Listbox de verdade (clicável),
- * e não texto solto.
- */
+/** Garante o dropdown (Listbox) de Status na linha escrita. */
 function applyStatusListValidation(worksheet, statusCol, rowNumber, formula) {
   if (!formula) return;
-  const cell = worksheet.getRow(rowNumber).getCell(statusCol);
-  cell.dataValidation = {
-    type: "list",
-    allowBlank: true,
-    formulae: [formula],
-    showErrorMessage: true,
-  };
+  worksheet.dvCol = numToCol(statusCol);
+  worksheet.dvFormula = formula;
+  worksheet.dvRows.push(rowNumber);
 }
 
-/**
- * Abre o workbook e faz uma cópia de segurança (.bak) do arquivo antes de
- * qualquer alteração. Guarda os bytes ORIGINAIS do arquivo inteiro e a
- * lista de abas graváveis — usados depois em `saveWorkbook` pra montar o
- * arquivo final protegendo tudo que o programa não edita (ver
- * lib/xlsxSurgery.js pro motivo completo).
- */
-async function openWorkbook(filePath, makeBackup, writableSheetNames = []) {
+async function openWorkbook(filePath, makeBackup) {
   if (!fs.existsSync(filePath)) {
     throw new Error(`Arquivo não encontrado: ${filePath}. Confira o caminho em config.json -> excel.filePath.`);
   }
-
   if (makeBackup) {
     const dir = path.dirname(filePath);
     const base = path.basename(filePath, path.extname(filePath));
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const backupPath = path.join(dir, `${base}.backup-${stamp}${path.extname(filePath)}`);
-    fs.copyFileSync(filePath, backupPath);
+    fs.copyFileSync(filePath, path.join(dir, `${base}.backup-${stamp}${path.extname(filePath)}`));
   }
-
-  const rawBuffer = fs.readFileSync(filePath);
-
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(rawBuffer);
-
-  workbook.__originalRawBuffer = rawBuffer;
-  workbook.__writableSheetNames = writableSheetNames;
-
-  return workbook;
+  return XlsxBook.open(fs.readFileSync(filePath));
 }
 
-/**
- * Salva o workbook de volta no mesmo caminho, de forma ATÔMICA: escreve
- * primeiro num arquivo temporário (na mesma pasta, mesmo disco) e só troca
- * pelo arquivo final com um `rename` — que é praticamente instantâneo —
- * em vez de escrever direto em cima do arquivo original.
- *
- * Isso importa especialmente aqui porque o arquivo fica dentro de uma pasta
- * sincronizada pelo OneDrive: escrever um .xlsx grande direto no destino
- * final pode levar alguns segundos, e se o OneDrive (ou um antivírus)
- * mexer no arquivo enquanto ele ainda está sendo escrito pela metade, o
- * resultado é um arquivo corrompido.
- *
- * Antes de trocar o arquivo de verdade, monta a versão final combinando o
- * ORIGINAL (intocado, pra tudo que o programa não edita -- outras abas,
- * Tabela Dinâmica, gráfico, Tabela, comentário, etc.) com só o que o
- * ExcelJS escreveu de fato novo (as duas abas graváveis + styles/shared
- * strings -- ver `buildFinalXlsxBuffer` em lib/xlsxSurgery.js), e só then
- * valida que todo XML do resultado abre sem erro. Se sobrar qualquer parte
- * malformada, aborta sem tocar no arquivo de verdade -- melhor a
- * sincronização falhar com um erro claro do que substituir uma planilha
- * boa por uma corrompida.
- */
-async function saveWorkbook(workbook, filePath) {
+/** Salva de forma atômica (tmp + rename) e só depois de validar que todo XML abre. */
+async function saveWorkbook(book, filePath) {
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
   const tmpPath = path.join(dir, `.${base}.tmp-${process.pid}-${Date.now()}`);
-
-  const cleanupTmp = () => {
+  const cleanup = () => {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch (_) {
-      /* ignora erro de limpeza, o erro original é o que importa */
-    }
+    } catch (_) {}
   };
 
-  try {
-    await workbook.xlsx.writeFile(tmpPath);
-  } catch (err) {
-    cleanupTmp();
-    if (err && (err.code === "EBUSY" || err.code === "EPERM")) {
-      throw new Error(
-        `Não consegui salvar "${filePath}" — parece que o arquivo está aberto no Excel. Feche a planilha e rode o sync de novo.`
-      );
-    }
-    throw err;
+  const buffer = await book.build();
+  const errors = await validateZipXmlPartsWellFormed(buffer);
+  if (errors.length > 0) {
+    throw new Error(
+      `Abortei o salvamento: XML inválido em ${errors.length} parte(s). O arquivo original NÃO foi alterado.\n` +
+        errors.map((e) => `  - ${e.path}: ${e.error}`).join("\n")
+    );
   }
 
   try {
-    let finalBuffer;
-    if (workbook.__originalRawBuffer) {
-      const writtenBuffer = fs.readFileSync(tmpPath);
-      finalBuffer = await buildFinalXlsxBuffer(
-        workbook.__originalRawBuffer,
-        writtenBuffer,
-        workbook.__writableSheetNames || []
-      );
-    } else {
-      finalBuffer = fs.readFileSync(tmpPath);
-    }
-
-    const xmlErrors = await validateZipXmlPartsWellFormed(finalBuffer);
-    if (xmlErrors.length > 0) {
-      const detalhe = xmlErrors.map((e) => `  - ${e.path}: ${e.error}`).join("\n");
-      throw new Error(
-        `Abortei o salvamento: o .xlsx que ia ser gravado tem XML inválido em ${xmlErrors.length} parte(s) ` +
-          `(o Excel provavelmente ia reportar "conteúdo ilegível" ao abrir). O arquivo original NÃO foi alterado.\n${detalhe}`
-      );
-    }
-
-    fs.writeFileSync(tmpPath, finalBuffer);
-  } catch (err) {
-    cleanupTmp();
-    throw err;
-  }
-
-  try {
+    fs.writeFileSync(tmpPath, buffer);
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
-    cleanupTmp();
+    cleanup();
     if (err && (err.code === "EBUSY" || err.code === "EPERM")) {
       throw new Error(
-        `Salvei o arquivo temporário mas não consegui substituir "${filePath}" — parece que o arquivo está aberto no Excel (ou o OneDrive está sincronizando ele agora). Feche a planilha, espere o ícone do OneDrive terminar de sincronizar, e rode o sync de novo.`
+        `Não consegui substituir "${filePath}" — o arquivo está aberto no Excel (ou o OneDrive está sincronizando). Feche a planilha, espere o OneDrive terminar e rode de novo.`
       );
     }
     throw err;
@@ -394,13 +221,12 @@ module.exports = {
   assertColumns,
   normalizeAzureId,
   findRowByAzureId,
+  findRowsByAzureId,
+  consolidarDuplicados,
   isRowEmpty,
-  lastDataRow,
-  firstFreeRow,
   appendStyledRow,
-  applyFallbackStyle,
-  autoFitColumns,
   addStatusColorRuleForNewRows,
+  readStatusList,
   computeStatusListFormula,
   applyStatusListValidation,
   openWorkbook,

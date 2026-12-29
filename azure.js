@@ -52,6 +52,25 @@ async function askIncludeBugs() {
   }
 }
 
+async function askTemplate() {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+
+  try {
+    while (true) {
+      const answer = await rl.question(`\nQual template do PowerPoint?\n  1 - Atual\n  2 - Novo (template_douglas)\n> `);
+      const normalized = answer.trim();
+
+      if (normalized === "1" || normalized === "2") {
+        return normalized;
+      }
+
+      console.log(`Entrada inválida. Digite 1 ou 2.`);
+    }
+  } finally {
+    rl.close();
+  }
+}
+
 const BUG_EXCLUSION_RE = /\s*AND\s+\[System\.Tags\]\s+NOT\s+CONTAINS\s+'Bug'/i;
 
 function applyProductToConfig(config, produto, { includeBugs = false } = {}) {
@@ -162,6 +181,7 @@ async function main() {
   const sprintsFlag = args.find((a) => a.startsWith("--sprints="));
   const produtoFlag = args.find((a) => a.startsWith("--produto="));
   const offline = args.includes("--offline");
+  const templateFlag = args.find((a) => a.startsWith("--template="));
   const bugsFlag = args.includes("--bugs") ? true : args.includes("--sem-bugs") ? false : null;
 
   const configPath = positional[0] || path.join(__dirname, "config.json");
@@ -188,6 +208,11 @@ async function main() {
     produto = await askProductSelection();
   }
   const includeBugs = bugsFlag !== null ? bugsFlag : await askIncludeBugs();
+  const template = templateFlag ? templateFlag.split("=")[1].trim() : await askTemplate();
+  if (template !== "1" && template !== "2") {
+    console.error("--template inválido. Use 1 ou 2.");
+    process.exit(1);
+  }
   config = applyProductToConfig(config, produto, { includeBugs });
   console.log(`Produto selecionado: ${produto}`);
   console.log(`Itens com tag Bug: ${includeBugs ? "INCLUÍDOS" : "não incluídos"}`);
@@ -259,10 +284,12 @@ async function main() {
   console.log(`Gerado: ${outPath}`);
 
   if (!args.includes("--no-render")) {
-    console.log("\nGerando o PowerPoint (render.js)...");
-    const renderResult = spawnSync("node", [path.join(__dirname, "render.js"), outPath], {
-      stdio: "inherit",
-    });
+    console.log("\nGerando o PowerPoint...");
+    const renderScript = template === "2" ? "render_novo.js" : "render.js";
+    const renderArgs = [path.join(__dirname, renderScript), outPath];
+    if (template === "2") renderArgs.push(`--produto=${produto}`);
+    console.log(`Template ${template === "2" ? "NOVO (render_novo.js)" : "ATUAL (render.js)"}`);
+    const renderResult = spawnSync("node", renderArgs, { stdio: "inherit" });
     if (renderResult.status !== 0) {
       console.error("render.js terminou com erro — o roadmap.json foi gerado, mas o PPTX não.");
       process.exit(renderResult.status || 1);

@@ -1,52 +1,31 @@
 @echo off
-REM rodar_sync.bat
-REM Duplo clique pra rodar "node sync.js" sem precisar abrir terminal na mao
-REM e sem deixar o PAT guardado em nenhum arquivo dentro da pasta do projeto.
+REM rodar_sync.bat  (MODO OFFLINE -- nao conecta no Azure, nao pede token)
 REM
-REM Usa a MESMA variavel de ambiente AZURE_DEVOPS_PAT do projeto
-REM Azure-Roadmap_Maker -- ou seja, se voce ja colou o token la (pelo
-REM gerar_roadmap.bat), este .bat ja enxerga o mesmo token automaticamente,
-REM sem precisar colar de novo aqui.
+REM Como usar:
+REM   1) Duplo clique: le o arquivo definido em config.json -> origem.arquivoOffline
+REM      (por padrao sync-planilha-LIVRE.json, na mesma pasta deste .bat).
+REM   2) Ou ARRASTE um arquivo .json em cima deste .bat para usar aquele arquivo.
+REM
+REM Para consultar o Azure de verdade, use o rodar_sync_online.bat.
 
-setlocal enabledelayedexpansion
-
-REM Garante que estamos rodando a partir da pasta onde este .bat esta salvo,
-REM nao da pasta em que o Windows abriu o cmd.
+setlocal
 cd /d "%~dp0"
-
-if "%AZURE_DEVOPS_PAT%"=="" (
-    echo Variavel AZURE_DEVOPS_PAT nao encontrada.
-    echo.
-    set /p PAT_INPUT="Cole aqui o seu Personal Access Token do Azure DevOps e aperte Enter: "
-    setx AZURE_DEVOPS_PAT "!PAT_INPUT!" >nul
-    set "AZURE_DEVOPS_PAT=!PAT_INPUT!"
-    echo.
-    echo Token salvo. Da proxima vez nao vai precisar colar de novo
-    echo ^(nem aqui, nem no Azure-Roadmap_Maker -- e o mesmo token pros dois^).
-    echo.
-)
 
 echo Lembrete: feche a planilha no Excel antes de continuar, senao o
 echo Windows trava o arquivo pra escrita.
 echo.
 pause
 
-node sync.js
+if "%~1"=="" (
+    node sync.js --offline
+) else (
+    node sync.js --offline "%~1"
+)
 
 if errorlevel 1 (
     echo.
     echo ============================================
-    echo O comando falhou ^(veja o erro acima -- provavelmente o token venceu^).
-    set /p RETRY="Quer colar um token novo e tentar de novo agora? (S/N): "
-    if /i "!RETRY!"=="S" (
-        set /p PAT_INPUT="Cole o novo Personal Access Token e aperte Enter: "
-        setx AZURE_DEVOPS_PAT "!PAT_INPUT!" >nul
-        set "AZURE_DEVOPS_PAT=!PAT_INPUT!"
-        echo.
-        echo Tentando de novo...
-        echo.
-        node sync.js
-    )
+    echo O comando falhou. Veja a mensagem de ERRO acima.
 )
 
 echo.

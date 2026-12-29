@@ -42,32 +42,37 @@ function resolveStatus(item, config) {
     return { status: mapping.statusForaDoGrupoLivre || "Backlog" };
   }
 
-  // 3) Iteration Path ainda na raiz do projeto (sem sprint atribuída) -> Backlog
-  const areaPathRaiz = config.query && config.query.areaPath;
-  if (mapping.iterationRootIsBacklog && areaPathRaiz && item.iterationPath === areaPathRaiz) {
-    return { status: mapping.statusForaDoGrupoLivre || "Backlog" };
-  }
-
-  // 4) Coluna do board "Closed/Em PRD" -> Entregue
+  // 3) Cards FINALIZADOS vencem a regra da raiz do projeto: um card Closed/Resolved
+  //    sem sprint (Iteration Path na raiz) NÃO é backlog.
+  //    3a) Coluna do board "Closed/Em PRD" -> Entregue
   const entregueCols = new Set(mapping.boardColumnEntregue || []);
-  if (entregueCols.has(item.boardColumn)) {
+  if (item.boardColumn && entregueCols.has(item.boardColumn)) {
     return { status: mapping.statusEntregue || "Entregue" };
   }
-
-  // 5) Coluna do board "Pronto para GMUD" / "Adicionar na GMUD do dia" -> Pronto GMUD
+  //    3b) Coluna do board "Pronto para GMUD" / "Adicionar na GMUD do dia" -> GMUD
   const gmudCols = new Set(mapping.boardColumnGmud || []);
-  if (gmudCols.has(item.boardColumn)) {
-    return { status: mapping.statusProntoGmud || "Pronto GMUD" };
+  if (item.boardColumn && gmudCols.has(item.boardColumn)) {
+    return { status: mapping.statusProntoGmud || "GMUD" };
+  }
+  //    3c) Sem coluna do board (arquivo offline): o State decide
+  if (!item.boardColumn && mapping.stateFallback && mapping.stateFallback[item.state]) {
+    return { status: mapping.stateFallback[item.state] };
   }
 
-  // 6) Tag "Análise Técnica" OU coluna "Em investigação (Spike)" -> Em Análise Técnica TI
+  // 4) Tag "Análise Técnica" OU coluna "Em investigação (Spike)" -> Em Análise Técnica TI
   const analiseCols = new Set(mapping.boardColumnAnaliseTecnica || []);
   const temTagAnaliseTecnica = mapping.tagAnaliseTecnica && hasTag(item, mapping.tagAnaliseTecnica);
   if (temTagAnaliseTecnica || analiseCols.has(item.boardColumn)) {
     return { status: mapping.statusAnaliseTecnica || "Em Análise Técnica TI" };
   }
 
-  // 7) Catch-all: tudo o mais fica "Na sprint Atual"
+  // 5) Iteration Path ainda na raiz do projeto (sem sprint atribuída) -> Backlog
+  const areaPathRaiz = config.query && config.query.areaPath;
+  if (mapping.iterationRootIsBacklog && areaPathRaiz && item.iterationPath === areaPathRaiz) {
+    return { status: mapping.statusForaDoGrupoLivre || "Backlog" };
+  }
+
+  // 6) Catch-all: tudo o mais fica "Na sprint Atual"
   return { status: mapping.statusNaSprintAtual || "Na sprint Atual" };
 }
 
@@ -82,9 +87,9 @@ function resolveClassificacao(item, config) {
     Bug: "Bug",
     Melhoria: "Melhoria",
   };
-  for (const [tag, valor] of Object.entries(mapping)) {
-    if (hasTag(item, tag)) return valor;
-  }
+  const achados = Object.entries(mapping).filter(([tag]) => hasTag(item, tag));
+  // Card com as DUAS tags (Bug e Melhoria): ambíguo, não decide -- mantém o que já está na planilha.
+  if (achados.length === 1) return achados[0][1];
   return null;
 }
 
@@ -103,4 +108,19 @@ function podeAtualizarStatus(statusAtual, config) {
   return managed.has(atual);
 }
 
-module.exports = { resolveStatus, resolveClassificacao, podeAtualizarStatus };
+/**
+ * Classificação: só sobrescreve se a célula estiver vazia ou com um dos
+ * valores que o próprio programa escreve (Melhoria/BUG, ignorando
+ * maiúsculas e espaços nas pontas). Spike, Pesquisa etc. (manuais) ficam.
+ */
+function podeAtualizarClassificacao(atual, config) {
+  const managed = new Set(
+    ((config.statusMapping && config.statusMapping.classificacaoManaged) || ["Melhoria", "BUG"]).map((v) =>
+      v.trim().toLowerCase()
+    )
+  );
+  const texto = atual === null || atual === undefined ? "" : String(atual).trim().toLowerCase();
+  return texto === "" || managed.has(texto);
+}
+
+module.exports = { resolveStatus, resolveClassificacao, podeAtualizarStatus, podeAtualizarClassificacao };
